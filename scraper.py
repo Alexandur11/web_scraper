@@ -1,13 +1,13 @@
 import random
 import time
+from pathlib import Path
 
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.chrome.options import Options
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, ElementClickInterceptedException
 from selenium import webdriver
-
 
 class Scraper:
     def __init__(self,
@@ -15,21 +15,28 @@ class Scraper:
                  headless: bool = True,
                  timeout: int = 10,
                  url: str = None,
+                 download_dir: str = None,
                  ):
         self.options = Options()
 
-        # --- Fingerprint / automation-flag hardening ---
+        # --- Automation flags and preferences ---
         self.options.add_argument("--disable-blink-features=AutomationControlled")
         self.options.add_experimental_option("excludeSwitches", ["enable-automation"])
         self.options.add_experimental_option("useAutomationExtension", False)
-        self.options.add_experimental_option("prefs", {
+        prefs = {
             "credentials_enable_service": False,
             "profile.password_manager_enabled": False,
             "profile.default_content_setting_values.notifications": 2,
-        })
+            "download.prompt_for_download": False,  # never show the Save As window
+            "plugins.always_open_pdf_externally": True,  # download PDFs instead of opening them
+            "intl.accept_languages": "bg-BG,bg,en-US,en",  # language the site is asked for
+        }
+        if download_dir is not None:
+            # Must be an absolute path, or Chrome ignores it
+            prefs["download.default_directory"] = str(Path(download_dir).resolve())
+        self.options.add_experimental_option("prefs", prefs)
 
-        # --- Stability / sandboxing ---
-        self.options.add_argument("--no-sandbox")
+        # --- Stability ---
         self.options.add_argument("--disable-dev-shm-usage")
         self.options.add_argument("--disable-gpu")
         self.options.add_argument("--disable-extensions")
@@ -38,9 +45,7 @@ class Scraper:
         self.options.add_argument("--start-maximized")
         self.options.add_argument("--lang=bg-BG")  # match locale to the site being scraped
 
-        # --- Reduce automation "tells" further ---
-        self.options.add_argument("--disable-features=IsolateOrigins,site-per-process")
-        self.options.add_argument("--disable-web-security")  # optional, use only if needed
+        # --- Skip Chrome's first-run screens ---
         self.options.add_argument("--no-first-run")
         self.options.add_argument("--no-default-browser-check")
 
@@ -53,48 +58,70 @@ class Scraper:
         self.driver = webdriver.Chrome(options=self.options)
         self.wait = WebDriverWait(self.driver, timeout)
 
-        # --- CDP-level patching: strip webdriver flag + cdc_ variables ---
-        self._patch_automation_fingerprint()
+        if download_dir is not None:
+            # Replace a file that has the same name. Without this, Chrome keeps
+            # the old one and saves the new one as "data (1).zip".
+            self.driver.execute_cdp_cmd("Browser.setDownloadBehavior", {
+                "behavior": "allow",
+                "downloadPath": prefs["download.default_directory"],
+            })
 
         if url is not None:
-            self.driver.get(url)
+            try:
+                self.driver.get(url)
+            except Exception:
+                self.close()  # don't leave Chrome running if the page can't be opened
+                raise
 
-    def _patch_automation_fingerprint(self):
-        """Inject JS before every page load to mask common automation tells."""
-        stealth_js = """
-            Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-            window.chrome = { runtime: {} };
-            Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-            Object.defineProperty(navigator, 'languages', {get: () => ['bg-BG', 'bg', 'en-US', 'en']});
-            const originalQuery = window.navigator.permissions.query;
-            window.navigator.permissions.query = (parameters) => (
-                parameters.name === 'notifications'
-                    ? Promise.resolve({ state: Notification.permission })
-                    : originalQuery(parameters)
-            );
-        """
-        try:
-            self.driver.execute_cdp_cmd(
-                "Page.addScriptToEvaluateOnNewDocument",
-                {"source": stealth_js}
-            )
-        except Exception as e:
-            print(f"Warning: could not patch automation fingerprint: {e}")
+    # --- Lifecycle ---
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def close(self):
+        """Close the browser. Any download still running is cancelled."""
+        self.driver.quit()
+
+    # --- Page interaction ---
 
     def random_sleep(self, x: float, y: float):
         """Sleep for a random duration between x and y seconds (human-like jitter)."""
         duration = random.uniform(x, y)
         time.sleep(duration)
 
+    def get_link(self, xpath: str) -> str:
+        try:
+            element = self.wait.until(
+                EC.visibility_of_element_located((By.XPATH, xpath))
+            )
+        except TimeoutException as e:
+            raise TimeoutException(f"Link not visible: {xpath}") from e
+
+        return element.get_attribute("href")
+
     def click_element(self, button_xpath: str = None):
         if not button_xpath:
             raise ValueError("button_xpath is required")
+
         try:
-            self.wait.until(
+            element = self.wait.until(
                 EC.element_to_be_clickable((By.XPATH, button_xpath))
-            ).click()
+            )
         except TimeoutException as e:
             raise TimeoutException(f"Element not clickable: {button_xpath}") from e
+
+        self.driver.execute_script(
+            "arguments[0].scrollIntoView({block: 'center'});", element
+        )
+
+        try:
+            element.click()
+        except ElementClickInterceptedException:
+            # Something (e.g. an ad) is covering the element, so click it via JavaScript
+            self.driver.execute_script("arguments[0].click();", element)
 
     def input_data(self, data: str, field_xpath: str):
         if data is None:
@@ -105,15 +132,22 @@ class Scraper:
             field = self.wait.until(
                 EC.presence_of_element_located((By.XPATH, field_xpath))
             )
+            # File upload fields are often hidden and can't be cleared
+            if field.get_attribute("type") != "file":
+                field = self.wait.until(
+                    EC.element_to_be_clickable((By.XPATH, field_xpath))
+                )
+                if field.tag_name != "select":
+                    field.clear()
         except TimeoutException as e:
-            raise TimeoutException(f"Element not found: {field_xpath}") from e
+            raise TimeoutException(f"Field not found or not ready: {field_xpath}") from e
         field.send_keys(data)
 
     def get_text_from_element(self, element_xpath: str) -> str:
+        """Wait until the element has visible text, then return it."""
         try:
-            element = self.wait.until(
-                EC.presence_of_element_located((By.XPATH, element_xpath))
+            return self.wait.until(
+                lambda driver: driver.find_element(By.XPATH, element_xpath).text.strip()
             )
         except TimeoutException as e:
-            raise TimeoutException(f"Element not found: {element_xpath}") from e
-        return element.text
+            raise TimeoutException(f"Element missing or has no visible text: {element_xpath}") from e
